@@ -2,9 +2,25 @@
 
 ## Agent Instructions Hierarchy
 When working on tasks, agents should check for and follow specialized AGENTS.md files in project subfolders:
+- Workspace-wide guidance for the `A:\` drive lives in `A:\GlobalDocs\AGENTS.md`; repository-local `AGENTS.md` files (this file and `EngineApps/Games/*/AGENTS.md`) take precedence for `RemakeEngine`-specific rules
 - Check `EngineApps/Games/*/AGENTS.md` for game module-specific guidelines
 - Game and tool module instructions override general engine instructions when applicable
 - Always read the most specific AGENTS.md for the context you're working in
+
+## Root Projects at A:\
+`A:\RemakeEngine\Main` resides within the broader `A:\` multi-project workspace, indexed by `A:\GlobalDocs` ([A:\GlobalDocs\AGENTS.md](file:///A:/GlobalDocs/AGENTS.md), [A:\GlobalDocs\README.md](file:///A:/GlobalDocs/README.md), [A:\GlobalDocs\docs\architecture-map.md](file:///A:/GlobalDocs/docs/architecture-map.md), and [A:\GlobalDocs\docs\cross-project-dependencies.md](file:///A:/GlobalDocs/docs/cross-project-dependencies.md)).
+
+- **Sibling `RemakeEngine` directories (`A:\RemakeEngine`):**
+  - `A:\RemakeEngine\Extension` — old Custom LuaLS/MoonSharp VS Code extension fork.
+  - `A:\RemakeEngine\old` — Archived legacy prototypes and snapshots.
+- **Directly related root projects at `A:\`:**
+  - `A:\BetterHexEditor` — Native Rust hex editor and TOML/Rhai `.dat` binary format parser (e.g., `formats/param_sfo.dat`, tested against PS3 `PARAM.SFO` files in `RemakeEngine`).
+  - `A:\WebDev` — Multi-site Deno/Astro/.NET workspace including `GitCloud` / `GitCloud-Api` (`GET /api/modules` verified module registry for `RemakeEngine`).
+  - `A:\BetterVscode` — Houses `BetterGitNet` (owner of the `.betterGit/` metadata contract used across `A:\` repos) and custom VS Code extensions.
+- **Other root projects at `A:\`** (see `A:\GlobalDocs` for the full catalog):
+  - `.NET`/Avalonia desktop apps: `A:\FileExplorer` (templated from `EngineNet`), `A:\NetState` (with external build cache in `A:\workspace`), `A:\environment-manager`, `A:\SwannBetterCloud`.
+  - Additional projects/repositories: `A:\ReactOs`, `A:\WebScraper`, `A:\AI-Chat`, `A:\atom-simulation`, `A:\esp32-S3`, `A:\TechStack`, `A:\uMatrix`.
+- **Scope and performance:** Avoid unbounded recursive walks or unscoped searches across `A:\` or `A:\RemakeEngine` (use targeted paths or `A:\GlobalDocs` telemetry/docs instead), and defer to each project's own local `AGENTS.md` / `agents.md` before working in another root project.
 
 ## Setup
 - Build: `dotnet build RemakeEngine.slnx`
@@ -12,6 +28,16 @@ When working on tasks, agents should check for and follow specialized AGENTS.md 
 ## Use Exact Code style
 always prefer PascalCase
 always check the [Style.md](Style.md), at all times when writing or modifying C# code.
+
+## Required C# quality checks
+
+Before modifying any C# codebase, run CodebaseAnalyzer from the Remake Engine root against each affected codebase. Run it again after changes with the same target directories and options.
+
+```pwsh
+dotnet run --project CodebaseAnalyzer -- "<source-directory>" --summary
+```
+
+Compare the reports and fix avoidable new or worsened findings in the changed code. Explain retained findings when the analyzer is wrong or misleading, or when complexity or another trade-off is required for the code to work correctly. Report the comparison and any exceptions in the handoff. For a new codebase, run the same command before editing and record the empty baseline. See the [CodebaseAnalyzer guide](CodebaseAnalyzer/README.md).
 
 ## CONTRIBUTING
 See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines and workflows.

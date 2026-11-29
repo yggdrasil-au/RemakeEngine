@@ -1,155 +1,178 @@
-using System;
-using System.Collections.Generic;
-using System.IO;
-using System.Linq;
-using System.Text.RegularExpressions;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 
 namespace CodebaseAnalyzer;
 
-public class ProjectInfo {
-    public string Name { get; set; } = "";
-    public string Path { get; set; } = "";
-    public string Dir { get; set; } = "";
-    public List<string> Refs { get; set; } = new();
-    public int Loc { get; set; }
-    /// <summary>Physical lines containing source tokens, including lines with inline comments.</summary>
-    public int CodeLines { get; set; }
-    /// <summary>Nonblank lines containing only comment text.</summary>
-    public int CommentLines { get; set; }
-    /// <summary>Empty or whitespace-only physical lines.</summary>
-    public int BlankLines { get; set; }
-    public int Files { get; set; }
-}
-
-public class FileSystemNode {
+internal sealed class FileSystemNode {
     public bool IsDir { get; set; } = true;
-    public Dictionary<string, FileSystemNode> Children { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public Dictionary<string, FileSystemNode> Children { get; } = new(StringComparer.Ordinal);
     public FileStats? Stats { get; set; }
 }
 
-public class Program {
-    static readonly HashSet<string> IgnoreDirs = new(StringComparer.OrdinalIgnoreCase) {
-        "bin", "obj", ".git", ".idea", ".vscode", ".history", "engineapps",
-        "remakeenginedocs", "enginebuild", "schemas", ".bettergit", ".github", "enginenettest"
-    };
+public static class Program {
+    private const string Usage = """
+        Usage: dotnet run --project CodebaseAnalyzer -- <source-directory> [--summary | --functions]
 
-    public static void Main(string[] args) {
-        bool functionMode = args.Any(a => a.Equals("--functions", StringComparison.OrdinalIgnoreCase) || a.Equals("-f", StringComparison.OrdinalIgnoreCase));
-        string targetDir = args.FirstOrDefault(a => !a.StartsWith("-")) ?? (Directory.Exists("../EngineNet") ? "../EngineNet" : "../");
+          <source-directory>  Scan C# files recursively from this relative or absolute directory.
+          --summary           Show aggregate metrics and review candidates without the project graph or file tree.
+          -f, --functions     Estimate method references and visibility using the scanned source.
+          -h, --help          Show this help.
 
-        var (projectsDict, sortedProjs) = DiscoverProjects(targetDir);
+        The default report includes the project graph, file tree, metrics, and review candidates.
+        Exit codes: 0 = report or help, 1 = scan error or no source files, 2 = invalid arguments.
+        """;
 
-        if (functionMode) {
-            RunFunctionAnalysis(targetDir, sortedProjs);
-            return;
+    private enum ReportMode { Full, Summary, Functions }
+
+    /// <summary>Runs a read-only analysis of an explicitly selected C# source directory.</summary>
+    public static int Main(string[] Args) {
+        if (Args.Length == 0 || Args is ["--help" or "-h"]) {
+            Console.WriteLine(Usage);
+            return 0;
+        }
+        if (!TryParseArguments(Args, out string? DirectoryPath, out ReportMode Mode)) {
+            Console.Error.WriteLine("Specify one source directory and at most one report option.");
+            Console.Error.WriteLine(Usage);
+            return 2;
         }
 
-        Console.WriteLine($"\nAnalyzing structure and metrics for: {Path.GetFullPath(targetDir)}...\n");
-
-        var allStats = new FileStats();
-        var alerts = new List<string>();
-        var classRegistry = new Dictionary<string, int>();
-        var fileCounts = new Dictionary<string, (int classes, int loc, List<(string, int)> details)>();
-        var treeRoot = new FileSystemNode();
-
-
-        foreach (var filePath in GetFilesValid(targetDir)) {
-            var stats = AnalyzeSingleFile(filePath);
-            AddToTree(treeRoot, Path.GetRelativePath(targetDir, filePath), stats);
-
-            allStats.TotalLines += stats.TotalLines; allStats.CodeLines += stats.CodeLines;
-            allStats.CommentLines += stats.CommentLines; allStats.BlankLines += stats.BlankLines;
-            allStats.FlatClasses += stats.FlatClasses; allStats.NestedClasses += stats.NestedClasses;
-            allStats.Interfaces += stats.Interfaces; allStats.Enums += stats.Enums;
-            allStats.Structs += stats.Structs; allStats.Records += stats.Records;
-
-            allStats.TotalFunctions += stats.TotalFunctions;
-            allStats.MethodDetails.AddRange(stats.MethodDetails);
-            allStats.FuncPub += stats.FuncPub; allStats.FuncPubStat += stats.FuncPubStat;
-            allStats.FuncPriv += stats.FuncPriv; allStats.FuncPrivStat += stats.FuncPrivStat;
-            allStats.FuncProt += stats.FuncProt; allStats.FuncProtStat += stats.FuncProtStat;
-            allStats.FuncInt += stats.FuncInt; allStats.FuncIntStat += stats.FuncIntStat;
-
-            allStats.TotalVariables += stats.TotalVariables;
-            allStats.VarsPub += stats.VarsPub; allStats.VarsPriv += stats.VarsPriv;
-            allStats.VarsStat += stats.VarsStat;
-
-            if (stats.MaxNestingLevel > allStats.MaxNestingLevel) allStats.MaxNestingLevel = stats.MaxNestingLevel;
-            if (stats.MaxCyclomaticComplexity > allStats.MaxCyclomaticComplexity) allStats.MaxCyclomaticComplexity = stats.MaxCyclomaticComplexity;
-            if (stats.MaxParameters > allStats.MaxParameters) allStats.MaxParameters = stats.MaxParameters;
-
-            string RelativePath = Path.GetRelativePath(targetDir, filePath);
-            foreach (MethodStats Method in stats.MethodDetails.Where(Method => Method.Complexity > 15)) {
-                string Kind = Method.IsDispatchOnly ? "DISPATCH" : "COMPLEXITY";
-                string Nested = Method.NestedCallableDecisions > 0 ? $", Nested callable decisions: {Method.NestedCallableDecisions}, Direct complexity: {Method.DirectComplexity}" : "";
-                alerts.Add($"[{Kind}] {RelativePath}:{Method.Line} {Method.Name} (Complexity: {Method.Complexity}, Switch cases: {Method.DispatchCases}{Nested})");
-            }
-            if (stats.MaxNestingLevel > 5) alerts.Add($"[DEEP NESTING] {RelativePath} (Block Depth: {stats.MaxNestingLevel})");
-            if (stats.TotalLines > 600 && stats.TotalFunctions > 0) alerts.Add($"[LARGE IMPLEMENTATION] {RelativePath} (Lines: {stats.TotalLines})");
-
-            var owner = GetOwningProject(filePath, sortedProjs);
-            if (owner != null) {
-                owner.Loc += stats.TotalLines;
-                owner.CodeLines += stats.CodeLines;
-                owner.CommentLines += stats.CommentLines;
-                owner.BlankLines += stats.BlankLines;
-                owner.Files++;
+        try {
+            string TargetDirectory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(DirectoryPath!));
+            SourceScope Scope = SourceScope.Discover(TargetDirectory);
+            if (Scope.SourceFiles.Count == 0) {
+                Console.Error.WriteLine($"No C# source files found in '{TargetDirectory}' after exclusions.");
+                return 1;
             }
 
-            fileCounts[filePath] = (stats.FlatClasses + stats.NestedClasses, stats.TotalLines, stats.ClassDetails);
+            if (Mode == ReportMode.Functions) {
+                RunFunctionAnalysis(TargetDirectory, Scope);
+            } else {
+                RunMetrics(TargetDirectory, Scope, Mode == ReportMode.Full);
+            }
+            return 0;
+        } catch (Exception Exception) when (Exception is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) {
+            Console.Error.WriteLine($"Could not analyze '{DirectoryPath}': {Exception.Message}");
+            return 1;
+        }
+    }
 
-            foreach (var cls in stats.ClassDetails) {
-                if (classRegistry.ContainsKey(cls.Name)) classRegistry[cls.Name] += cls.Loc;
-                else classRegistry[cls.Name] = cls.Loc;
+    private static bool TryParseArguments(string[] Args, out string? DirectoryPath, out ReportMode Mode) {
+        DirectoryPath = null;
+        Mode = ReportMode.Full;
+        foreach (string Arg in Args) {
+            if (Arg.StartsWith('-')) {
+                if (Mode != ReportMode.Full) {
+                    return false;
+                }
+                Mode = Arg.ToLowerInvariant() switch {
+                    "--summary" => ReportMode.Summary,
+                    "--functions" or "-f" => ReportMode.Functions,
+                    _ => ReportMode.Full
+                };
+                if (Mode == ReportMode.Full) {
+                    return false;
+                }
+            } else if (DirectoryPath is null && !string.IsNullOrWhiteSpace(Arg)) {
+                DirectoryPath = Arg;
+            } else {
+                return false;
             }
         }
-
-        PrintProjectGraph(projectsDict);
-        Console.WriteLine(new string('=', 105));
-        Console.WriteLine(" 📂 FILE SYSTEM TREE");
-        Console.WriteLine(new string('=', 105));
-        PrintTreeNode(Path.GetFileName(Path.GetFullPath(targetDir)), treeRoot, isRoot: true);
-
-        PrintSummary(allStats, classRegistry, fileCounts, alerts);
+        return DirectoryPath is not null;
     }
 
     #region Standard Analysis Methods
 
-    static (Dictionary<string, ProjectInfo>, List<ProjectInfo>) DiscoverProjects(string rootDir) {
-        var csprojFiles = new Dictionary<string, ProjectInfo>();
-        var projRefPattern = new Regex(@"<ProjectReference\s+Include\s*=\s*""([^""]+)""", RegexOptions.IgnoreCase);
+    private static void RunMetrics(string TargetDirectory, SourceScope Scope, bool IncludeDetails) {
+        Console.WriteLine($"\nAnalyzing structure and metrics for: {TargetDirectory}\n");
+        FileStats AllStats = new();
+        List<string> Alerts = [];
+        Dictionary<string, int> ClassRegistry = new(StringComparer.Ordinal);
+        Dictionary<string, (int Classes, int Lines)> FileCounts = new(StringComparer.Ordinal);
+        FileSystemNode TreeRoot = new();
 
-        foreach (var file in Directory.GetFiles(rootDir, "*.csproj", SearchOption.AllDirectories)) {
-            if (IgnoreDirs.Any(d => file.Contains($"{Path.DirectorySeparatorChar}{d}{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase))) continue;
+        foreach (string FilePath in Scope.SourceFiles) {
+            FileStats Stats = AnalyzeSingleFile(FilePath);
+            string RelativePath = Path.GetRelativePath(TargetDirectory, FilePath);
+            AddReviewCandidates(Alerts, RelativePath, Stats);
+            AccumulateMetrics(AllStats, Stats);
+            if (IncludeDetails) {
+                AddToTree(TreeRoot, RelativePath, Stats);
+                CountProjectFile(Scope.GetOwningProject(FilePath), Stats);
+            }
 
-            var absPath = Path.GetFullPath(file);
-            csprojFiles[absPath] = new ProjectInfo {
-                Name = Path.GetFileNameWithoutExtension(file),
-                Path = absPath, Dir = Path.GetDirectoryName(absPath)!
-            };
+            FileCounts.Add(RelativePath, (Stats.FlatClasses + Stats.NestedClasses, Stats.TotalLines));
+            foreach ((string Name, int Lines) in Stats.ClassDetails) {
+                ClassRegistry[Name] = ClassRegistry.GetValueOrDefault(Name) + Lines;
+            }
         }
 
-        foreach (var proj in csprojFiles.Values) {
-            try {
-                string content = File.ReadAllText(proj.Path);
-                foreach (Match m in projRefPattern.Matches(content)) {
-                    string refPath = Path.GetFullPath(Path.Combine(proj.Dir, m.Groups[1].Value.Replace('\\', Path.DirectorySeparatorChar)));
-                    if (csprojFiles.ContainsKey(refPath)) proj.Refs.Add(csprojFiles[refPath].Name);
-                    else proj.Refs.Add(Path.GetFileNameWithoutExtension(refPath) + " (External)");
-                }
-            } catch { }
+        if (IncludeDetails) {
+            Scope.ReadProjectReferences(Console.Error);
+            PrintProjectGraph(Scope.Projects);
+            Console.WriteLine(new string('=', 105));
+            Console.WriteLine(" 📂 FILE SYSTEM TREE");
+            Console.WriteLine(new string('=', 105));
+            PrintTreeNode(new DirectoryInfo(TargetDirectory).Name, TreeRoot, isRoot: true);
         }
 
-        return (csprojFiles, csprojFiles.Values.OrderByDescending(p => p.Dir.Length).ToList());
+        PrintSummary(AllStats, ClassRegistry, FileCounts, Alerts);
     }
 
-    public static ProjectInfo? GetOwningProject(string filepath, List<ProjectInfo> sortedProjs) {
-        string absPath = Path.GetFullPath(filepath);
-        return sortedProjs.FirstOrDefault(p => absPath.StartsWith(p.Dir + Path.DirectorySeparatorChar) || absPath == p.Dir);
+    private static void AccumulateMetrics(FileStats Totals, FileStats Stats) {
+        Totals.TotalLines += Stats.TotalLines;
+        Totals.CodeLines += Stats.CodeLines;
+        Totals.CommentLines += Stats.CommentLines;
+        Totals.BlankLines += Stats.BlankLines;
+        Totals.FlatClasses += Stats.FlatClasses;
+        Totals.NestedClasses += Stats.NestedClasses;
+        Totals.Interfaces += Stats.Interfaces;
+        Totals.Enums += Stats.Enums;
+        Totals.Structs += Stats.Structs;
+        Totals.Records += Stats.Records;
+        Totals.TotalFunctions += Stats.TotalFunctions;
+        Totals.MethodDetails.AddRange(Stats.MethodDetails);
+        Totals.FuncPub += Stats.FuncPub;
+        Totals.FuncPubStat += Stats.FuncPubStat;
+        Totals.FuncPriv += Stats.FuncPriv;
+        Totals.FuncPrivStat += Stats.FuncPrivStat;
+        Totals.FuncProt += Stats.FuncProt;
+        Totals.FuncProtStat += Stats.FuncProtStat;
+        Totals.FuncInt += Stats.FuncInt;
+        Totals.FuncIntStat += Stats.FuncIntStat;
+        Totals.MaxNestingLevel = Math.Max(Totals.MaxNestingLevel, Stats.MaxNestingLevel);
+        Totals.MaxCyclomaticComplexity = Math.Max(Totals.MaxCyclomaticComplexity, Stats.MaxCyclomaticComplexity);
+        Totals.MaxParameters = Math.Max(Totals.MaxParameters, Stats.MaxParameters);
     }
+
+    private static void AddReviewCandidates(List<string> Alerts, string RelativePath, FileStats Stats) {
+        foreach (MethodStats Method in Stats.MethodDetails.Where(Method => Method.Complexity > 15)) {
+            string Kind = Method.IsDispatchOnly ? "DISPATCH" : "COMPLEXITY";
+            string Nested = Method.NestedCallableDecisions > 0
+                ? $", Nested callable decisions: {Method.NestedCallableDecisions}, Direct complexity: {Method.DirectComplexity}"
+                : "";
+            Alerts.Add($"[{Kind}] {RelativePath}:{Method.Line} {Method.Name} (Complexity: {Method.Complexity}, Switch cases: {Method.DispatchCases}{Nested})");
+        }
+        if (Stats.MaxNestingLevel > 5) {
+            Alerts.Add($"[DEEP NESTING] {RelativePath} (Block Depth: {Stats.MaxNestingLevel})");
+        }
+        if (Stats.TotalLines > 600 && Stats.TotalFunctions > 0) {
+            Alerts.Add($"[LARGE IMPLEMENTATION] {RelativePath} (Lines: {Stats.TotalLines})");
+        }
+    }
+
+    private static void CountProjectFile(ProjectInfo? Project, FileStats Stats) {
+        if (Project is null) {
+            return;
+        }
+        Project.Loc += Stats.TotalLines;
+        Project.CodeLines += Stats.CodeLines;
+        Project.CommentLines += Stats.CommentLines;
+        Project.BlankLines += Stats.BlankLines;
+        Project.Files++;
+    }
+
 
     static void AddToTree(FileSystemNode root, string relPath, FileStats stats) {
         var parts = relPath.Split(Path.DirectorySeparatorChar);
@@ -161,20 +184,25 @@ public class Program {
         current.Children[parts.Last()] = new FileSystemNode { IsDir = false, Stats = stats };
     }
 
-    static void PrintProjectGraph(Dictionary<string, ProjectInfo> projectsDict) {
+    private static void PrintProjectGraph(List<ProjectInfo> Projects) {
         Console.WriteLine(new string('=', 105));
         Console.WriteLine(" 📦 SUBPROJECT ARCHITECTURE & DEPENDENCY GRAPH");
         Console.WriteLine(new string('=', 105));
-        if (projectsDict.Count == 0) { Console.WriteLine("No .csproj files found.\n"); return; }
+        if (Projects.Count == 0) {
+            Console.WriteLine("No .csproj files found.\n");
+            return;
+        }
 
-        foreach (var p in projectsDict.Values.OrderBy(x => x.Name)) {
-            Console.WriteLine($" {p.Name} ({p.Files} files, {p.Loc} lines)");
-            Console.WriteLine($"   Lines: Code: {p.CodeLines} | Empty: {p.BlankLines} | Comment: {p.CommentLines}");
-            if (p.Refs.Count > 0) {
-                for (int i = 0; i < p.Refs.Count; i++) {
-                    Console.WriteLine($"   {(i == p.Refs.Count - 1 ? "└─" : "├─")} Depends on: {p.Refs[i]}");
+        foreach (ProjectInfo Project in Projects.OrderBy(Project => Project.Name, StringComparer.Ordinal)) {
+            Console.WriteLine($" {Project.Name} ({Project.Files} files, {Project.Loc} lines)");
+            Console.WriteLine($"   Lines: Code: {Project.CodeLines} | Empty: {Project.BlankLines} | Comment: {Project.CommentLines}");
+            if (Project.Refs.Count > 0) {
+                for (int Index = 0; Index < Project.Refs.Count; Index++) {
+                    Console.WriteLine($"   {(Index == Project.Refs.Count - 1 ? "└─" : "├─")} Depends on: {Project.Refs[Index]}");
                 }
-            } else Console.WriteLine("   └─ No internal project references.");
+            } else {
+                Console.WriteLine("   └─ No project references listed.");
+            }
             Console.WriteLine();
         }
     }
@@ -209,60 +237,19 @@ public class Program {
         }
     }
 
-    static IEnumerable<string> GetFilesValid(string rootPath) {
-        var files = new List<string>();
-        var dirs = new Queue<string>();
-        dirs.Enqueue(rootPath);
-        while (dirs.Count > 0) {
-            string currentDir = dirs.Dequeue();
-            try {
-                foreach (string dir in Directory.GetDirectories(currentDir)) {
-                    if (!IgnoreDirs.Contains(Path.GetFileName(dir))) dirs.Enqueue(dir);
-                }
-                foreach (string file in Directory.GetFiles(currentDir, "*.cs")) {
-                    if (!file.EndsWith(".Designer.cs")) files.Add(file);
-                }
-            } catch (UnauthorizedAccessException) { }
-        }
-        return files;
+    private static FileStats AnalyzeSingleFile(string FilePath) {
+        SyntaxTree Tree = CSharpSyntaxTree.ParseText(File.ReadAllText(FilePath), path: FilePath);
+        MetricWalker Walker = new();
+        Walker.Visit((CompilationUnitSyntax)Tree.GetRoot());
+        SourceLineMetrics.Populate(Tree, Walker.Stats);
+        return Walker.Stats;
     }
 
-    static FileStats AnalyzeSingleFile(string filepath) {
-        string code = File.ReadAllText(filepath);
-        var stats = new FileStats();
-        var tree = CSharpSyntaxTree.ParseText(code);
-        SourceLineMetrics.Populate(tree, stats);
-        var walker = new MetricWalker();
-        walker.Visit(tree.GetCompilationUnitRoot());
-
-        stats.FlatClasses = walker.Stats.FlatClasses; stats.NestedClasses = walker.Stats.NestedClasses;
-        stats.Interfaces = walker.Stats.Interfaces; stats.Enums = walker.Stats.Enums;
-        stats.Structs = walker.Stats.Structs; stats.Records = walker.Stats.Records;
-
-        stats.TotalFunctions = walker.Stats.TotalFunctions;
-        stats.FuncPub = walker.Stats.FuncPub; stats.FuncPubStat = walker.Stats.FuncPubStat;
-        stats.FuncPriv = walker.Stats.FuncPriv; stats.FuncPrivStat = walker.Stats.FuncPrivStat;
-        stats.FuncProt = walker.Stats.FuncProt; stats.FuncProtStat = walker.Stats.FuncProtStat;
-        stats.FuncInt = walker.Stats.FuncInt; stats.FuncIntStat = walker.Stats.FuncIntStat;
-
-        stats.TotalVariables = walker.Stats.TotalVariables;
-        stats.VarsPub = walker.Stats.VarsPub; stats.VarsPriv = walker.Stats.VarsPriv;
-        stats.VarsStat = walker.Stats.VarsStat;
-
-        stats.MaxNestingLevel = walker.Stats.MaxNestingLevel;
-        stats.MaxCyclomaticComplexity = walker.Stats.MaxCyclomaticComplexity;
-        stats.TotalComplexity = walker.Stats.TotalComplexity;
-        stats.MaxParameters = walker.Stats.MaxParameters;
-        stats.ClassDetails.AddRange(walker.Stats.ClassDetails);
-        stats.MethodDetails.AddRange(walker.Stats.MethodDetails);
-
-        return stats;
-    }
-
-    static void PrintSummary(FileStats stats, Dictionary<string, int> classReg, Dictionary<string, (int cls, int loc, List<(string, int)> det)> fileCounts, List<string> alerts) {
+    static void PrintSummary(FileStats stats, Dictionary<string, int> classReg, Dictionary<string, (int Classes, int Lines)> fileCounts, List<string> alerts) {
         Console.WriteLine(new string('=', 105));
         Console.WriteLine(" 📊 GLOBAL CODEBASE SUMMARY");
         Console.WriteLine(new string('=', 105));
+        Console.WriteLine($"C# Files Scanned:   {fileCounts.Count}");
         Console.WriteLine($"Total Lines:        {stats.TotalLines}");
         Console.WriteLine($"Code Lines:         {stats.CodeLines}");
         Console.WriteLine($"Empty Lines:        {stats.BlankLines}");
@@ -296,8 +283,8 @@ public class Program {
         Console.WriteLine(new string('-', 105));
         Console.WriteLine(" 📁 FILES WITH THE MOST CLASSES");
         Console.WriteLine(new string('-', 105));
-        foreach (var kvp in fileCounts.OrderByDescending(k => k.Value.cls).Take(5).Select((v, i) => new { v, i })) {
-            Console.WriteLine($"{kvp.i + 1,2}. {Path.GetFileName(kvp.v.Key),-65} {kvp.v.Value.cls,3} classes ({kvp.v.Value.loc} lines)");
+        foreach (var kvp in fileCounts.OrderByDescending(k => k.Value.Classes).Take(5).Select((v, i) => new { v, i })) {
+            Console.WriteLine($"{kvp.i + 1,2}. {kvp.v.Key,-65} {kvp.v.Value.Classes,3} classes ({kvp.v.Value.Lines} lines)");
         }
 
         Console.WriteLine(new string('-', 105));
@@ -306,7 +293,7 @@ public class Program {
         if (alerts.Count > 0) foreach (var a in alerts.OrderBy(a => a)) Console.WriteLine($"  * {a}");
         else Console.WriteLine("  * No configured thresholds exceeded; correctness and runtime safety are not assessed.");
         Console.WriteLine("Scope: source files only; project ownership uses nearest directory, not evaluated MSBuild Compile items.");
-        Console.WriteLine("Counts exclude ignored/generated output directories and Designer files. Class sizes include comments and nested types.");
+        Console.WriteLine("Counts exclude generated file names, ignored directories and linked entries. Class sizes include comments and nested types.");
         Console.WriteLine(new string('=', 105) + "\n");
     }
 
@@ -314,12 +301,11 @@ public class Program {
 
     #region Deep Function Analysis
 
-    static void RunFunctionAnalysis(string targetDir, List<ProjectInfo> sortedProjs) {
-        Console.WriteLine($"\n🔍 Running Deep Semantic Function Analysis for: {Path.GetFullPath(targetDir)}...\n");
+    private static void RunFunctionAnalysis(string TargetDirectory, SourceScope Scope) {
+        Console.WriteLine($"\n🔍 Estimating method references and visibility for: {TargetDirectory}\n");
         Console.WriteLine("Building memory compilation... (This may take a moment to parse the syntax trees)");
 
-        var files = GetFilesValid(targetDir).ToList();
-        var trees = files.Select(f => CSharpSyntaxTree.ParseText(File.ReadAllText(f), path: f)).ToList();
+        var trees = Scope.SourceFiles.Select(FilePath => CSharpSyntaxTree.ParseText(File.ReadAllText(FilePath), path: FilePath)).ToList();
 
         // Include basic standard libs to prevent completely broken semantic models
         var references = new[] {
@@ -341,7 +327,7 @@ public class Program {
         // Pass 2: Tally all references & callers
         foreach (var tree in trees) {
             var model = compilation.GetSemanticModel(tree);
-            var walker = new MethodReferenceWalker(model, methods, sortedProjs);
+            var walker = new MethodReferenceWalker(model, methods, Scope);
             walker.Visit(tree.GetCompilationUnitRoot());
         }
 
@@ -394,7 +380,7 @@ public class Program {
 
             foreach (var info in group.OrderBy(x => x.Symbol.Name)) {
                 string current = GetCurrentAccess(info.Symbol);
-                string suggested = GetSuggestedAccess(info, sortedProjs);
+                string suggested = GetSuggestedAccess(info, Scope);
 
                 bool isUnused = suggested == "Unused";
                 bool canDowngrade = !isUnused && suggested != "Keep" && AccessScore(suggested) < AccessScore(current);
@@ -422,7 +408,8 @@ public class Program {
         Console.WriteLine($" Potential Unused Methods:{unusedCount, 5}");
         Console.WriteLine($" Over-exposed Methods:    {overExposedCount, 5}");
         Console.WriteLine(new string('=', 115));
-        Console.WriteLine("* Note: Unused methods may be Reflection targets, API endpoints, or Engine callbacks (e.g. Update).\n");
+        Console.WriteLine("* Method references are estimated from scanned source with basic runtime references. Package references, MSBuild settings and external callers can affect results.");
+        Console.WriteLine("* Methods reported as unused may be reflection targets, API endpoints, or framework callbacks.\n");
     }
 
     static string GetCurrentAccess(IMethodSymbol symbol) {
@@ -449,7 +436,7 @@ public class Program {
         };
     }
 
-    static string GetSuggestedAccess(MethodUsageInfo info, List<ProjectInfo> sortedProjs) {
+    static string GetSuggestedAccess(MethodUsageInfo info, SourceScope Scope) {
         string name = info.Symbol.Name;
         // Ignore standard engine/framework callbacks that shouldn't be constrained
         if (name is "Main" or "Awake" or "Start" or "Update" or "LateUpdate" or "FixedUpdate" or "OnEnable" or "OnDisable" or "OnDestroy" or "init")
@@ -482,7 +469,7 @@ public class Program {
 
         // --- PROJECT BOUNDARY CROSS-CHECK ---
         string methodFile = info.Symbol.Locations.FirstOrDefault()?.SourceTree?.FilePath ?? "";
-        var methodProj = GetOwningProject(methodFile, sortedProjs);
+        var methodProj = Scope.GetOwningProject(methodFile);
         string methodProjName = methodProj?.Name ?? "UnknownProject";
 
         // If called from outside its own .csproj directory, keep it whatever it is!
@@ -559,15 +546,15 @@ public class MethodDeclarationWalker : CSharpSyntaxWalker {
     }
 }
 
-public class MethodReferenceWalker : CSharpSyntaxWalker {
+internal sealed class MethodReferenceWalker : CSharpSyntaxWalker {
     private readonly SemanticModel _model;
     private readonly Dictionary<IMethodSymbol, MethodUsageInfo> _methods;
-    private readonly List<ProjectInfo> _sortedProjs;
+    private readonly SourceScope Scope;
 
-    public MethodReferenceWalker(SemanticModel model, Dictionary<IMethodSymbol, MethodUsageInfo> methods, List<ProjectInfo> sortedProjs) {
+    public MethodReferenceWalker(SemanticModel model, Dictionary<IMethodSymbol, MethodUsageInfo> methods, SourceScope Scope) {
         _model = model;
         _methods = methods;
-        _sortedProjs = sortedProjs;
+        this.Scope = Scope;
     }
 
     public override void VisitIdentifierName(IdentifierNameSyntax node) {
@@ -598,7 +585,7 @@ public class MethodReferenceWalker : CSharpSyntaxWalker {
                 // Locate the calling file and cross-reference its .csproj ownership
                 var callerFile = node.SyntaxTree.FilePath;
                 if (!string.IsNullOrEmpty(callerFile)) {
-                    var callerProj = Program.GetOwningProject(callerFile, _sortedProjs);
+                    var callerProj = Scope.GetOwningProject(callerFile);
                     if (callerProj != null) usage.CallerProjects.Add(callerProj.Name);
                 }
             }

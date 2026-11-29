@@ -61,6 +61,7 @@ If you are planning a release, coordinate the tag with maintainers so secrets (S
 4. **Submit a pull request:** Explain the intent, link to the driving module or issue, and include reproduction steps if fixing a bug. Ensure CI (build + tests + SonarCloud) is green.
 
 ### Pull Request Checklist
+- [ ] For each changed C# codebase, run [CodebaseAnalyzer](CodebaseAnalyzer/README.md) before and after changes and explain any retained new or worsened findings.
 - [ ] `dotnet build RemakeEngine.slnx`
 - [ ] `dotnet test RemakeEngine.slnx`
 - [ ] Behavioural changes covered by automated tests

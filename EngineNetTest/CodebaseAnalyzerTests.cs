@@ -3,7 +3,7 @@ using Microsoft.CodeAnalysis.CSharp;
 
 namespace EngineNetTest;
 
-/// <summary>Checks analyzer classifications that inform refactoring decisions.</summary>
+/// <summary>Checks analyzer classifications and the source scope used by its CLI reports.</summary>
 [TestClass]
 public sealed class CodebaseAnalyzerTests {
     /// <summary>Implicit interface members are public, while explicit private methods and class defaults remain private.</summary>
@@ -70,6 +70,49 @@ public sealed class CodebaseAnalyzerTests {
         Assert.AreEqual(2, Stats.NestedClasses);
         Assert.Contains("Test.Owner.Nested", Stats.ClassDetails.Select(Detail => Detail.Name).ToArray());
         Assert.Contains("Test.Other.Nested", Stats.ClassDetails.Select(Detail => Detail.Name).ToArray());
+    }
+
+    /// <summary>Absolute game tool paths use the same source scope in project discovery and both metrics reports.</summary>
+    [TestMethod]
+    [DoNotParallelize]
+    public void Cli_ScansProjectsUnderAbsoluteGamePathAndSkipsGeneratedFiles() {
+        DirectoryInfo Fixture = Directory.CreateTempSubdirectory("codebase-analyzer-");
+        TextWriter OriginalOutput = Console.Out;
+        using StringWriter Output = new();
+        try {
+            DirectoryInfo Target = Fixture.CreateSubdirectory(Path.Combine("EngineApps", "Games", "Example Viewer"));
+            DirectoryInfo Library = Target.CreateSubdirectory("Library");
+            DirectoryInfo Build = Target.CreateSubdirectory(Path.Combine(".build", "obj"));
+            File.WriteAllText(Path.Combine(Target.FullName, "Viewer.csproj"), """
+                <Project><ItemGroup><ProjectReference Include='Library\Library.csproj' /></ItemGroup></Project>
+                """);
+            File.WriteAllText(Path.Combine(Library.FullName, "Library.csproj"), "<Project />");
+            File.WriteAllText(Path.Combine(Build.FullName, "Ignored.csproj"), "<Project />");
+            File.WriteAllText(Path.Combine(Target.FullName, "Viewer.cs"), "class Viewer { void Show() { } }");
+            File.WriteAllText(Path.Combine(Library.FullName, "Reader.cs"), "class Reader { }");
+            File.WriteAllText(Path.Combine(Build.FullName, "Ignored.cs"), "class Ignored { }");
+            File.WriteAllText(Path.Combine(Target.FullName, "Generated.G.CS"), "class Generated { }");
+
+            Console.SetOut(Output);
+            Assert.AreEqual(0, CodebaseAnalyzer.Program.Main([Target.FullName]));
+            string Report = Output.ToString();
+            StringAssert.Contains(Report, "Viewer (1 files, 1 lines)");
+            StringAssert.Contains(Report, "Library (1 files, 1 lines)");
+            StringAssert.Contains(Report, "Depends on: Library");
+            StringAssert.Contains(Report, "C# Files Scanned:   2");
+            Assert.DoesNotContain("Ignored", Report);
+
+            Output.GetStringBuilder().Clear();
+            Assert.AreEqual(0, CodebaseAnalyzer.Program.Main(["--summary", Target.FullName]));
+            Report = Output.ToString();
+            StringAssert.Contains(Report, "C# Files Scanned:   2");
+            StringAssert.Contains(Report, "REVIEW CANDIDATES");
+            Assert.DoesNotContain("FILE SYSTEM TREE", Report);
+            Assert.DoesNotContain("DEPENDENCY GRAPH", Report);
+        } finally {
+            Console.SetOut(OriginalOutput);
+            Fixture.Delete(recursive: true);
+        }
     }
 
     private static FileStats Analyze(string Source) {
