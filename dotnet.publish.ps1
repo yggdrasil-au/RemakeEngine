@@ -74,8 +74,7 @@ $CanSignBuilds = $IsWindows -and (Get-Command New-SelfSignedCertificate -ErrorAc
 if ($CanSignBuilds) {
     $SigningCertificate = New-SelfSignedCertificate -Subject "CN=yggdrasilAu" -Type CodeSigningCert -CertStoreLocation "Cert:\CurrentUser\My"
     Write-Host "Created temporary code-signing certificate for CN=yggdrasilAu" -ForegroundColor Cyan
-}
-elseif ($IsWindows) {
+} elseif ($IsWindows) {
     Write-Warning "Code signing cmdlets are not available; builds will continue without signing."
 }
 
@@ -107,9 +106,9 @@ if (Test-Path $ProjectToml) {
     $minor = ([regex]::Match($tomlContent, "(?m)^minor\s*=\s*(\d+)")).Groups[1].Value
     $patch = ([regex]::Match($tomlContent, "(?m)^patch\s*=\s*(\d+)")).Groups[1].Value
     $version = "$major.$minor.$patch"
-}
-else {
-    $version = "1.0.0"
+} else {
+    # error
+    throw "Project TOML not found: $ProjectToml"
 }
 
 # 2. Define configurations

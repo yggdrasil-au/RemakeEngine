@@ -1,4 +1,4 @@
-# C# Code Style
+# essential C# Code Style
 
 ## Types
 
@@ -36,6 +36,7 @@ internal sealed partial class Engine {
 ## Bracing
 
 Use **K&R-style bracing**, where the opening brace `{` is placed on the same line as the type, method, or control structure declaration.
+When existing code already uses a different bracing style, convert it to K&R-style bracing for consistency.
 
 ```csharp
 public class MyClass : BaseClass {

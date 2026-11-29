@@ -11,7 +11,7 @@ When working on tasks, agents should check for and follow specialized AGENTS.md 
 
 ## Use Exact Code style
 always prefer PascalCase
-read [Style.md](Style.md)
+always check the [Style.md](Style.md), at all times when writing or modifying C# code.
 
 ## CONTRIBUTING
 See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines and workflows.
@@ -70,3 +70,6 @@ when adding new new features, or changing existing features update the lua scrip
 
 however when making changes to a lua script the user should test the changes manually, it is however possible to execute the lua scripts using the engine cli commands contructed based on the operations.toml for that game module
 
+## Online research
+
+Where necessary or helpful, agents should attempt to research complex goals online before wasting time on something that may already be available on the internet.

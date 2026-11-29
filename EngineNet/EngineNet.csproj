@@ -6,6 +6,7 @@
         <OutputType>Exe</OutputType> <!-- moved from WinExe to Exe to fix the countless TUI issues, will need to manually fix the terminal popup in GUI mode -->
         <LangVersion>latest</LangVersion>
         <ImplicitUsings>disable</ImplicitUsings>
+
         <EnableDefaultItems>false</EnableDefaultItems>
         <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
         <StartupObject>EngineNet.Program</StartupObject>
@@ -24,6 +25,7 @@
 
     </PropertyGroup>
 
+    <!-- define the application metadata -->
     <PropertyGroup>
         <AssemblyName>EngineNet</AssemblyName>
         <Company>YggdrasilAu</Company>
